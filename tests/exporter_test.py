@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from datetime import datetime, timedelta
 import unittest
 from unittest import mock
 
@@ -170,6 +171,21 @@ class ClientTest(unittest.TestCase):
         with self.assertRaises(exporter.ApiError):
             self.client.fetch_user()
 
+    def test_fetch_response_time_sends_from_and_to(self):
+        self.get.return_value = _response(json={"summary": {"avg": 10}})
+        result = self.client.fetch_response_time(42, 3600)
+        self.assertEqual(result, {"summary": {"avg": 10}})
+        (url,) = self.get.call_args.args
+        self.assertEqual(
+            url, "https://api.uptimerobot.com/v3/monitors/42/stats/response-time"
+        )
+        params = self.get.call_args.kwargs["params"]
+        self.assertIn("from", params)
+        self.assertIn("to", params)
+        start = datetime.strptime(params["from"], "%Y-%m-%dT%H:%M:%SZ")
+        end = datetime.strptime(params["to"], "%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(end - start, timedelta(seconds=3600))
+
 
 class CollectorTest(unittest.TestCase):
     def setUp(self):
@@ -191,6 +207,24 @@ class CollectorTest(unittest.TestCase):
         out = exporter.Collector(self.client, response_times=True).collect()
         self.client.fetch_response_time.assert_called_once_with(42, 3600)
         self.assertIn("uptimerobot_response_time{", out)
+
+    def test_response_time_error_does_not_fail_refresh(self):
+        self.client.fetch_response_time.side_effect = exporter.ApiError(
+            "GET /monitors/42/stats/response-time: HTTP 400"
+        )
+        out = exporter.Collector(self.client, response_times=True).collect()
+        self.assertIn("uptimerobot_up 1\n", out)
+        self.assertIn("uptimerobot_status{", out)
+        self.assertNotIn("uptimerobot_response_time{", out)
+
+    def test_response_time_rate_limit_triggers_backoff(self):
+        self.client.fetch_response_time.side_effect = exporter.ApiError(
+            "rate limit", retry_after=60
+        )
+        collector = exporter.Collector(self.client, cache_ttl=0, response_times=True)
+        self.assertIn("uptimerobot_up 0\n", collector.collect())
+        self.assertIn("uptimerobot_up 0\n", collector.collect())
+        self.assertEqual(self.client.fetch_monitors.call_count, 1)
 
     def test_backoff_on_rate_limit(self):
         self.client.fetch_monitors.side_effect = exporter.ApiError(

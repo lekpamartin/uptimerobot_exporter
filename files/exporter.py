@@ -121,10 +121,14 @@ class UptimeRobotClient:
         return self.get("/user/me")
 
     def fetch_response_time(self, monitor_id: Any, window: int) -> Dict[str, Any]:
-        start = datetime.now(timezone.utc) - timedelta(seconds=window)
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(seconds=window)
         return self.get(
             f"/monitors/{monitor_id}/stats/response-time",
-            {"from": start.strftime("%Y-%m-%dT%H:%M:%SZ")},
+            {
+                "from": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "to": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
         )
 
 
@@ -290,9 +294,18 @@ class Collector:
             for item in monitors:
                 if _status_value(item.get("status")) != 0:
                     continue
-                response_times[item.get("id")] = self.client.fetch_response_time(
-                    item.get("id"), self.response_time_window
-                )
+                try:
+                    response_times[item.get("id")] = self.client.fetch_response_time(
+                        item.get("id"), self.response_time_window
+                    )
+                except ApiError as exc:
+                    if exc.retry_after is not None:
+                        raise
+                    log.warning(
+                        "Failed to fetch response time for monitor %s: %s",
+                        item.get("id"),
+                        exc,
+                    )
 
         return (
             format_prometheus(monitors, response_times)
